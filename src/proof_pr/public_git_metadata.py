@@ -13,6 +13,18 @@ from pathlib import Path
 DEFAULT_EMAIL_PATTERN = (
     r"(^[0-9]+\+[^@]+@users\.noreply\.github\.com$|^noreply@github\.com$)"
 )
+HISTORICAL_EMAIL_EXCEPTIONS = {
+    "615430269a5a7433a1cd90850dc75506875e4f71": {
+        "authored": "2026-06-20",
+        "accepted": "2026-12-05",
+        "reason": "published history, rewrite declined",
+    },
+    "13a38bde216cdef83273c0cad25a87306e798d4e": {
+        "authored": "2026-07-03",
+        "accepted": "2026-12-05",
+        "reason": "published history, rewrite declined",
+    },
+}
 
 
 @dataclass(frozen=True)
@@ -62,8 +74,7 @@ def _git(cwd: Path, *args: str) -> str:
         ["git", *args],
         cwd=cwd,
         check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
     )
     return result.stdout
@@ -94,6 +105,8 @@ def _check_email(
     name: str,
     email: str,
 ) -> None:
+    if field in ("author", "committer") and object_id in HISTORICAL_EMAIL_EXCEPTIONS:
+        return
     if not allowed.search(email):
         findings.append(Finding(ref, object_id, field, name, email))
 

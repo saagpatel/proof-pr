@@ -111,9 +111,10 @@ The validator is intentionally lightweight. It checks structure, required
 fields, enum values, and the tier/evidence basics. It does not decide whether a
 claim is true; the receipt author still owns honest evidence.
 
-To audit Git history and release tags, use either metadata checker. Both exit 1
-on this checkout because historical email metadata falls outside the default
-allowlist. Use the `--base-ref` example below to check only newly introduced commits.
+To audit Git history and release tags, use either metadata checker. On 2026-12-05,
+the project accepted the author and committer email metadata of two published
+commits to preserve their history. Each exception is keyed by the full commit
+SHA. All other commits and annotated taggers still use the configured email regex.
 
 ```bash
 python3 scripts/check_public_git_metadata.py --ref HEAD --ref 'refs/tags/v*'
@@ -125,7 +126,8 @@ proof-pr check-public-git-metadata --ref HEAD --ref 'refs/tags/v*'
 Run these commands from the repository root with Python 3.11 or later. The core
 CLI has no runtime dependencies; source wrappers work without installing the
 package. Start with a focused harness for the changed surface, for example
-`python3 scripts/test_validation_contract.py` for receipt/schema changes.
+`python3 scripts/test_validation_contract.py` for receipt/schema changes or
+`python3 scripts/test_public_git_metadata.py` for commit email exceptions.
 
 The core fixture baseline mirrors
 [the self-check workflow](.github/workflows/proof-pr-validate.yml):
