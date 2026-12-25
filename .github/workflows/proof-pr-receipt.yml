@@ -131,7 +131,9 @@ jobs:
           fetch-depth: 0
 
       - name: Install proof-pr
-        run: python3 -m pip install "git+https://github.com/saagpatel/proof-pr.git@${{ inputs.proof_pr_ref }}"
+        env:
+          PROOF_PR_REF: ${{ inputs.proof_pr_ref }}
+        run: python3 -m pip install "git+https://github.com/saagpatel/proof-pr.git@${PROOF_PR_REF}"
 
       - name: Check public git metadata
         if: ${{ inputs.check_public_git_metadata }}
