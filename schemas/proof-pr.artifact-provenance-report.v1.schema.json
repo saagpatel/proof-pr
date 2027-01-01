@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://proof-pr.dev/schemas/proof-pr.artifact-provenance-report.v1.schema.json",
+  "$id": "https://saagarpatel.dev/schemas/proof-pr/proof-pr.artifact-provenance-report.v1.schema.json",
   "title": "proof-pr derived artifact provenance report v1",
   "type": "object",
   "additionalProperties": false,

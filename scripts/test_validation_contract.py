@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +25,27 @@ from proof_pr.validate_receipts import (  # noqa: E402
 
 
 Mutator = Callable[[dict[str, Any]], None]
+
+SCHEMA_HOSTS = {
+    "saagarpatel.dev",
+    "json-schema.org",
+    "github.com",
+    # No such top-level domain exists, so nobody else can register this name.
+    "local.proof-pr",
+}
+
+
+def _test_schema_addresses() -> None:
+    """Schema files may only name hosts on the list above."""
+    files = sorted((ROOT / "schemas").glob("*.json"))
+    assert files
+    refused = [
+        (path.name, address)
+        for path in files
+        for address in re.findall(r"https?://[^\s\"'<>)\\]+", path.read_text(encoding="utf-8"))
+        if urlsplit(address).hostname not in SCHEMA_HOSTS
+    ]
+    assert not refused, refused
 
 
 def _errors_for(payload: dict[str, Any]) -> list[str]:
@@ -127,6 +150,7 @@ def _test_ready_decisions() -> None:
 
 
 def main() -> int:
+    _test_schema_addresses()
     _test_ready_decisions()
     base = json.loads(
         (ROOT / "examples" / "pr-022-proof-pr-test-harness.json").read_text()
