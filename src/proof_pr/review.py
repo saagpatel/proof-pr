@@ -11,6 +11,7 @@ import re
 import stat
 import subprocess
 import sys
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -82,6 +83,21 @@ def metadata_path(private: Path) -> Path:
     return private.with_name(private.name.removesuffix(".private.pem") + ".json")
 
 
+@contextlib.contextmanager
+def reserved(path: Path) -> Iterator[BinaryIO]:
+    """A new file, mode 0600, open for writing. A failure, Ctrl-C too, removes it if still ours."""
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        try:
+            if hasattr(os, "fchmod"):  # not on Windows; the umask may have taken bits away
+                os.fchmod(stream.fileno(), 0o600)
+            yield stream
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.samestat(os.lstat(path), os.fstat(stream.fileno())):
+                    path.unlink()
+            raise
+
+
 def keygen(args: argparse.Namespace) -> int:
     _, local, _ = signing()
     out = Path(args.out_dir).expanduser()
@@ -96,35 +112,20 @@ def keygen(args: argparse.Namespace) -> int:
 
     key = Ed25519PrivateKey.generate()
     signer = local.LocalKeySigner(key)
-    contents = {
-        private: key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                   serialization.NoEncryption()),
-        public: key.public_key().public_bytes(serialization.Encoding.PEM,
-                                              serialization.PublicFormat.SubjectPublicKeyInfo),
-        metadata: (json.dumps({"keyid": signer.keyid, "vendor": args.vendor,
-                               "runner": args.runner}, indent=2) + "\n").encode(),
-    }
-    created: dict[Path, BinaryIO] = {}
-    try:
-        # Reserve all outputs exclusively, mode 0600, before any secret bytes.
-        for path in contents:
-            created[path] = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
-            if hasattr(os, "fchmod"):  # not on Windows; the umask may have taken bits away
-                os.fchmod(created[path].fileno(), 0o600)
-        # Write into the reserved files themselves: a path could have been swapped for a link.
-        for path, content in contents.items():
-            created[path].write(content)
-            created[path].flush()
-            os.fsync(created[path].fileno())  # a write error must show up before success
-    except BaseException:  # Ctrl-C too
-        for path, stream in created.items():
-            with contextlib.suppress(FileNotFoundError):
-                if os.path.samestat(os.lstat(path), os.fstat(stream.fileno())):  # still ours
-                    path.unlink()
-        raise
-    finally:
-        for stream in created.values():
-            stream.close()
+    contents = (
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                          serialization.NoEncryption()),
+        key.public_key().public_bytes(serialization.Encoding.PEM,
+                                      serialization.PublicFormat.SubjectPublicKeyInfo),
+        (json.dumps({"keyid": signer.keyid, "vendor": args.vendor,
+                     "runner": args.runner}, indent=2) + "\n").encode(),
+    )
+    # Reserve all three before any secret bytes are written.
+    with reserved(private) as one, reserved(public) as two, reserved(metadata) as three:
+        for stream, content in zip((one, two, three), contents, strict=True):
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())  # a write error must show up before success
     print(signer.keyid)
     return 0
 
