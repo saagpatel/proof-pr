@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -92,14 +93,20 @@ def keygen(args: argparse.Namespace) -> int:
     signer = local.LocalKeySigner.generate()
     created: list[Path] = []
     try:
-        # Reserve all outputs exclusively before checkseal's PEM helpers write.
+        # Reserve all outputs exclusively before any key is written.
         # In particular, the private inode is mode 0600 before any secret bytes.
         for path in (private, public, metadata):
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             created.append(path)
             os.close(fd)
-        local.write_private_pem(signer, str(private))
-        local.write_public_pem(signer, str(public))
+        # checkseal's PEM helpers refuse existing files since 0.1.2, so they write
+        # into an owner-only directory and the bytes go into the reserved files.
+        with tempfile.TemporaryDirectory(prefix=".keygen-", dir=out) as scratch:
+            for path, write_pem in ((private, local.write_private_pem),
+                                    (public, local.write_public_pem)):
+                pem = Path(scratch) / path.name
+                write_pem(signer, str(pem))
+                path.write_bytes(pem.read_bytes())
         metadata.write_text(json.dumps({"keyid": signer.keyid, "vendor": args.vendor,
                                         "runner": args.runner}, indent=2) + "\n")
     except Exception:
