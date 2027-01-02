@@ -71,6 +71,23 @@ def setup_key(out_dir: Path, vendor: str, runner: str) -> dict[str, Any]:
             "private": private, "public": public, "metadata": metadata}
 
 
+def assert_keygen_refuses_existing(root: Path) -> None:
+    names = [f"openai-runner-x.{suffix}" for suffix in ("private.pem", "public.pem", "json")]
+    for number, taken in enumerate(names):
+        out_dir = root / f"taken-{number}"
+        out_dir.mkdir()
+        (out_dir / taken).write_bytes(b"already here\n")
+        refused = command("review", "keygen", "--vendor", "openai", "--runner", "runner-x",
+                          "--out-dir", str(out_dir), expect=2)
+        assert "exist" in refused.stderr.lower() and taken in refused.stderr, refused.stderr
+        assert (out_dir / taken).read_bytes() == b"already here\n"
+        assert [path.name for path in out_dir.iterdir()] == [taken]
+
+    out_dir = root / "fresh"
+    setup_key(out_dir, "openai", "runner-x")
+    assert sorted(path.name for path in out_dir.iterdir()) == sorted(names)
+
+
 def write_allowlist(path: Path, *keys: dict[str, Any], overrides: dict[str, str] | None = None) -> None:
     entries = []
     for key in keys:
@@ -249,6 +266,7 @@ def main() -> int:
         collision = command("review", "keygen", "--vendor", "anthropic", "--runner",
                             "runner-a", "--out-dir", str(keys_dir), expect=2)
         assert "exist" in collision.stderr.lower()
+        assert_keygen_refuses_existing(root)
 
         store, allow = new_case(root, "genuine", keys)
         opaque_findings = b"private finding text stays outside the envelope\n"
