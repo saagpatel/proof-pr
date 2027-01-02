@@ -88,6 +88,75 @@ def assert_keygen_refuses_existing(root: Path) -> None:
     assert sorted(path.name for path in out_dir.iterdir()) == sorted(names)
 
 
+KEYGEN_CASES = """
+import argparse, os, sys
+from pathlib import Path
+from unittest.mock import patch
+from proof_pr.review import keygen
+
+case, root = sys.argv[1], Path(sys.argv[2])
+out = root / "out"
+out.mkdir(parents=True)
+elsewhere = root / "elsewhere"
+real_open = os.open
+args = argparse.Namespace(vendor="openai", runner="runner-x", out_dir=str(out))
+
+def hooked(path, flags, *rest, **kwargs):
+    fd = real_open(path, flags, *rest, **kwargs)
+    if Path(os.fsdecode(path)).name != "openai-runner-x.json":
+        return fd
+    # The metadata file is reserved last: both key files exist by now.
+    if case == "interrupt":
+        os.close(fd)
+        os.unlink(path)
+        raise KeyboardInterrupt
+    if case == "late-error":  # the last write fails, after the keys were written
+        os.close(fd)
+        return real_open(path, os.O_RDONLY)
+    private = out / "openai-runner-x.private.pem"
+    private.unlink()
+    private.symlink_to(elsewhere)
+    return fd
+
+if case == "dotdot":
+    (out / "sub").mkdir()
+    (root / "link").symlink_to(out / "sub")
+    args.out_dir = str(root / "link") + "/.."
+    keygen(args)
+    (out / "sub").rmdir()
+elif case == "umask":
+    os.umask(0o177)
+    keygen(args)
+else:
+    elsewhere.touch()
+    expected = {"interrupt": KeyboardInterrupt, "late-error": OSError, "swap": ()}[case]
+    with patch("os.open", hooked):
+        try:
+            keygen(args)
+        except expected:
+            pass
+        else:
+            assert case == "swap", "keygen reported success"
+    assert elsewhere.read_bytes() == b"", "the private key went through a swapped path"
+left = sorted(path.name for path in out.iterdir())
+complete = ["openai-runner-x.json", "openai-runner-x.private.pem", "openai-runner-x.public.pem"]
+assert left == ([] if case in ("interrupt", "late-error") else complete), left
+"""
+
+
+def assert_keygen_case(root: Path, case: str) -> None:
+    env = os.environ.copy()
+    if not USE_INSTALLED:
+        env["PYTHONPATH"] = str(ROOT / "src")
+    else:
+        env.pop("PYTHONPATH", None)
+    result = subprocess.run(
+        [sys.executable, "-c", KEYGEN_CASES, case, str(root / f"keygen-{case}")],
+        cwd=ROOT, env=env, text=True, capture_output=True, check=False, timeout=30,
+    )
+    assert result.returncode == 0, f"keygen {case}: {result.stderr}"
+
+
 def write_allowlist(path: Path, *keys: dict[str, Any], overrides: dict[str, str] | None = None) -> None:
     entries = []
     for key in keys:
@@ -267,6 +336,8 @@ def main() -> int:
                             "runner-a", "--out-dir", str(keys_dir), expect=2)
         assert "exist" in collision.stderr.lower()
         assert_keygen_refuses_existing(root)
+        for case in ("dotdot", "umask", "interrupt", "late-error", "swap"):
+            assert_keygen_case(root, case)
 
         store, allow = new_case(root, "genuine", keys)
         opaque_findings = b"private finding text stays outside the envelope\n"

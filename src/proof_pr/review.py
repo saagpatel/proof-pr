@@ -10,7 +10,6 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -90,29 +89,36 @@ def keygen(args: argparse.Namespace) -> int:
     private = out / f"{stem}.private.pem"
     public = out / f"{stem}.public.pem"
     metadata = out / f"{stem}.json"
-    signer = local.LocalKeySigner.generate()
-    created: list[Path] = []
+    # signing() has checked that the cryptography package is there.
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    signer = local.LocalKeySigner(key)
+    contents = {
+        private: key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                   serialization.NoEncryption()),
+        public: key.public_key().public_bytes(serialization.Encoding.PEM,
+                                              serialization.PublicFormat.SubjectPublicKeyInfo),
+        metadata: (json.dumps({"keyid": signer.keyid, "vendor": args.vendor,
+                               "runner": args.runner}, indent=2) + "\n").encode(),
+    }
+    created: dict[Path, int] = {}
     try:
-        # Reserve all outputs exclusively before any key is written.
-        # In particular, the private inode is mode 0600 before any secret bytes.
-        for path in (private, public, metadata):
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            created.append(path)
-            os.close(fd)
-        # checkseal's PEM helpers refuse existing files since 0.1.2, so they write
-        # into an owner-only directory and the bytes go into the reserved files.
-        with tempfile.TemporaryDirectory(prefix=".keygen-", dir=out) as scratch:
-            for path, write_pem in ((private, local.write_private_pem),
-                                    (public, local.write_public_pem)):
-                pem = Path(scratch) / path.name
-                write_pem(signer, str(pem))
-                path.write_bytes(pem.read_bytes())
-        metadata.write_text(json.dumps({"keyid": signer.keyid, "vendor": args.vendor,
-                                        "runner": args.runner}, indent=2) + "\n")
-    except Exception:
+        # Reserve all outputs exclusively, mode 0600, before any secret bytes.
+        for path in contents:
+            created[path] = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        # Write into the reserved files themselves: a path could have been swapped for a link.
+        for path, content in contents.items():
+            with open(created[path], "wb", closefd=False) as stream:
+                stream.write(content)
+    except BaseException:  # Ctrl-C too
         for path in created:
-            path.unlink()
+            path.unlink(missing_ok=True)
         raise
+    finally:
+        for fd in created.values():
+            os.close(fd)
     print(signer.keyid)
     return 0
 
