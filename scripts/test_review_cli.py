@@ -115,6 +115,10 @@ def hooked(path, flags, *rest, **kwargs):
         return real_open(path, os.O_RDONLY)
     private = out / "openai-runner-x.private.pem"
     private.unlink()
+    if case == "late-error-replaced":  # the same failure, with somebody else's file at a path
+        private.write_bytes(b"not ours")
+        os.close(fd)
+        return real_open(path, os.O_RDONLY)
     private.symlink_to(elsewhere)
     return fd
 
@@ -124,12 +128,21 @@ if case == "dotdot":
     args.out_dir = str(root / "link") + "/.."
     keygen(args)
     (out / "sub").rmdir()
-elif case == "umask":
-    os.umask(0o177)
+elif case in ("umask", "umask-read"):
+    os.umask(0o177 if case == "umask" else 0o600)
     keygen(args)
+    assert {path.stat().st_mode & 0o777 for path in out.iterdir()} == {0o600}
+elif case == "fsync-error":
+    with patch("os.fsync", side_effect=OSError("synthetic write error")):
+        try:
+            keygen(args)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("keygen reported success")
 else:
     elsewhere.touch()
-    expected = {"interrupt": KeyboardInterrupt, "late-error": OSError, "swap": ()}[case]
+    expected = {"interrupt": KeyboardInterrupt, "swap": ()}.get(case, OSError)
     with patch("os.open", hooked):
         try:
             keygen(args)
@@ -140,12 +153,17 @@ else:
     assert elsewhere.read_bytes() == b"", "the private key went through a swapped path"
 left = sorted(path.name for path in out.iterdir())
 complete = ["openai-runner-x.json", "openai-runner-x.private.pem", "openai-runner-x.public.pem"]
-assert left == ([] if case in ("interrupt", "late-error") else complete), left
+if case == "late-error-replaced":
+    assert left == ["openai-runner-x.private.pem"], left
+    assert (out / left[0]).read_bytes() == b"not ours"
+else:
+    assert left == ([] if case in ("interrupt", "late-error", "fsync-error") else complete), left
 """
 
 
 def assert_keygen_case(root: Path, case: str) -> None:
     env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"  # no cache files under the odd umasks
     if not USE_INSTALLED:
         env["PYTHONPATH"] = str(ROOT / "src")
     else:
@@ -336,7 +354,8 @@ def main() -> int:
                             "runner-a", "--out-dir", str(keys_dir), expect=2)
         assert "exist" in collision.stderr.lower()
         assert_keygen_refuses_existing(root)
-        for case in ("dotdot", "umask", "interrupt", "late-error", "swap"):
+        for case in ("dotdot", "umask", "umask-read", "interrupt", "late-error",
+                     "late-error-replaced", "fsync-error", "swap"):
             assert_keygen_case(root, case)
 
         store, allow = new_case(root, "genuine", keys)

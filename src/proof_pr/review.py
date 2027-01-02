@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -12,7 +13,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from .json_utils import loads_unique_json
 
@@ -103,22 +104,27 @@ def keygen(args: argparse.Namespace) -> int:
         metadata: (json.dumps({"keyid": signer.keyid, "vendor": args.vendor,
                                "runner": args.runner}, indent=2) + "\n").encode(),
     }
-    created: dict[Path, int] = {}
+    created: dict[Path, BinaryIO] = {}
     try:
         # Reserve all outputs exclusively, mode 0600, before any secret bytes.
         for path in contents:
-            created[path] = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            created[path] = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
+            if hasattr(os, "fchmod"):  # not on Windows; the umask may have taken bits away
+                os.fchmod(created[path].fileno(), 0o600)
         # Write into the reserved files themselves: a path could have been swapped for a link.
         for path, content in contents.items():
-            with open(created[path], "wb", closefd=False) as stream:
-                stream.write(content)
+            created[path].write(content)
+            created[path].flush()
+            os.fsync(created[path].fileno())  # a write error must show up before success
     except BaseException:  # Ctrl-C too
-        for path in created:
-            path.unlink(missing_ok=True)
+        for path, stream in created.items():
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.samestat(os.lstat(path), os.fstat(stream.fileno())):  # still ours
+                    path.unlink()
         raise
     finally:
-        for fd in created.values():
-            os.close(fd)
+        for stream in created.values():
+            stream.close()
     print(signer.keyid)
     return 0
 
