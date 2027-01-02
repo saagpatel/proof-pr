@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -10,10 +11,10 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from .json_utils import loads_unique_json
 
@@ -82,6 +83,21 @@ def metadata_path(private: Path) -> Path:
     return private.with_name(private.name.removesuffix(".private.pem") + ".json")
 
 
+@contextlib.contextmanager
+def reserved(path: Path) -> Iterator[BinaryIO]:
+    """A new file, mode 0600, open for writing. A failure, Ctrl-C too, removes it if still ours."""
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        try:
+            if hasattr(os, "fchmod"):  # not on Windows; the umask may have taken bits away
+                os.fchmod(stream.fileno(), 0o600)
+            yield stream
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.samestat(os.lstat(path), os.fstat(stream.fileno())):
+                    path.unlink()
+            raise
+
+
 def keygen(args: argparse.Namespace) -> int:
     _, local, _ = signing()
     out = Path(args.out_dir).expanduser()
@@ -90,29 +106,26 @@ def keygen(args: argparse.Namespace) -> int:
     private = out / f"{stem}.private.pem"
     public = out / f"{stem}.public.pem"
     metadata = out / f"{stem}.json"
-    signer = local.LocalKeySigner.generate()
-    created: list[Path] = []
-    try:
-        # Reserve all outputs exclusively before any key is written.
-        # In particular, the private inode is mode 0600 before any secret bytes.
-        for path in (private, public, metadata):
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            created.append(path)
-            os.close(fd)
-        # checkseal's PEM helpers refuse existing files since 0.1.2, so they write
-        # into an owner-only directory and the bytes go into the reserved files.
-        with tempfile.TemporaryDirectory(prefix=".keygen-", dir=out) as scratch:
-            for path, write_pem in ((private, local.write_private_pem),
-                                    (public, local.write_public_pem)):
-                pem = Path(scratch) / path.name
-                write_pem(signer, str(pem))
-                path.write_bytes(pem.read_bytes())
-        metadata.write_text(json.dumps({"keyid": signer.keyid, "vendor": args.vendor,
-                                        "runner": args.runner}, indent=2) + "\n")
-    except Exception:
-        for path in created:
-            path.unlink()
-        raise
+    # signing() has checked that the cryptography package is there.
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    signer = local.LocalKeySigner(key)
+    contents = (
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                          serialization.NoEncryption()),
+        key.public_key().public_bytes(serialization.Encoding.PEM,
+                                      serialization.PublicFormat.SubjectPublicKeyInfo),
+        (json.dumps({"keyid": signer.keyid, "vendor": args.vendor,
+                     "runner": args.runner}, indent=2) + "\n").encode(),
+    )
+    # Reserve all three before any secret bytes are written.
+    with reserved(private) as one, reserved(public) as two, reserved(metadata) as three:
+        for stream, content in zip((one, two, three), contents, strict=True):
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())  # a write error must show up before success
     print(signer.keyid)
     return 0
 
